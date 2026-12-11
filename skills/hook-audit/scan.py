@@ -169,6 +169,12 @@ def settings_index(sources, problems):
 
     Keyed per event because async and timeout are properties of the entry, not of
     the command: the same script can be async on one event and blocking on another.
+
+    Two entries can configure one command on one event differently, most often two
+    projects whose settings were both found from the transcripts. A run does not say
+    which entry it came from, so the reading that cannot hide a wait wins: the hook
+    is async only if every entry says so, and has a timeout only if every entry
+    sets one.
     """
     idx = {}
     for path, origin, enabled, root in sources:
@@ -198,16 +204,18 @@ def settings_index(sources, problems):
                                        .replace("$CLAUDE_PLUGIN_ROOT", root))
                     for k in keys:
                         e = idx.setdefault((event, k), {
-                            "command": cmd, "async": False, "timeout_s": None,
+                            "command": cmd, "async": True, "timeout_s": None,
                             "enabled": False, "matchers": set(), "origins": set(),
-                            "label": False})
+                            "label": False, "untimed": False})
                         e["enabled"] = e["enabled"] or enabled
                         # Recorded under the statusMessage: --redact keeps it as written
                         # but for paths.
                         e["label"] = e["label"] or k == label
-                        e["async"] = e["async"] or bool(h.get("async"))
-                        if h.get("timeout") is not None:
-                            e["timeout_s"] = h["timeout"]   # settings are in seconds
+                        e["async"] = e["async"] and bool(h.get("async"))
+                        if h.get("timeout") is None:
+                            e["untimed"] = True
+                        e["timeout_s"] = (None if e["untimed"]
+                                          else h["timeout"])  # settings are in seconds
                         e["matchers"].add(g.get("matcher") or "*")
                         e["origins"].add(origin)
     return idx

@@ -143,6 +143,11 @@ that produced it. Six things make that matching non-obvious, and all six are han
   event, in place of its command. Which hook that was cannot be read back from the
   settings, so these rows are marked `#` and kept apart from the unmatched ones.
 
+A run does not say which settings file its hook came from. When two entries configure
+the same command on the same event differently, as two projects can, the hook is read
+as async only if every entry says so, and as having a timeout only if every entry sets
+one.
+
 Anything still unmatched is marked `?` in the report and counted as blocking, which is the
 conservative reading, not a measurement. So is a row marked `#`. Records that carry no
 hook identity by design (injected context, a message shown to the user) are counted on
@@ -297,6 +302,8 @@ Python 3.9以上、依存なし。ローカルのファイルを読むだけで�
 - プラグインのコマンドは`${CLAUDE_PLUGIN_ROOT}`が展開済みの形で記録されることがあるため、両方の形で索引します
 - プロジェクトのフックは、そのプロジェクトの`.claude/settings*.json`に書かれています。ログの各記録には書かれた場所のディレクトリが入っているので、そこから上へ辿ってプロジェクトの設定を探します。フラグの指定は要りません
 - セッションによっては、フックが`command hook 4`のように、コマンドではなくそのイベントの中での順番で記録されます。どのフックだったかは設定から引き直せないので、`#`を付けて、突き合わせられなかったものとは分けて出します
+
+実行の記録は、そのフックがどの設定ファイルのものかを持ちません。2つのプロジェクトが同じコマンドを同じイベントに違う設定で登録しているような場合は、すべての登録が非同期のときだけ非同期として、すべての登録がタイムアウトを持つときだけタイムアウトありとして扱います。
 
 それでも突き合わせられなかったものは`?`を付け、ブロックとして数えます。これは安全側の仮定であって、計測結果ではありません。`#`の行も同じ扱いです。もともとフックの名前を持たない記録(差し込まれたコンテキスト、利用者に見せるメッセージ)は、専用の行で件数を出します。名前を持つはずなのに持たない記録は件数と型名を出します。知らない型の記録も「知らない型」として報告します。自分が仕様を持っていない形式を読んでいるためです。
 

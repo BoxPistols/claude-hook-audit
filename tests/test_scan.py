@@ -63,8 +63,14 @@ PLUGIN_HOOKS = {"hooks": {
         {"type": "command", "command": DORMANT}]}],
 }}
 
-PROJECT_SETTINGS = {"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [
-    {"type": "command", "command": LOCAL, "timeout": 4}]}]}}
+PROJECT_SETTINGS = {"hooks": {
+    "PreToolUse": [{"matcher": "Write", "hooks": [
+        {"type": "command", "command": LOCAL, "timeout": 4}]}],
+    # The same command the user's settings make blocking with no timeout. This
+    # project makes it async with one, and a run does not say whose entry it used.
+    "UserPromptSubmit": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": WIDGET, "async": True, "timeout": 2}]}],
+}}
 
 PLUGIN_KEY = "reporter@example-marketplace"
 
@@ -233,6 +239,13 @@ class ScanTest(unittest.TestCase):
         r = self.rows[("PreToolUse", LOCAL)]
         self.assertTrue(r["in_settings"], "the project's settings were not found")
         self.assertEqual(r["timeout_s"], 4)
+
+    def test_another_projects_entry_cannot_make_a_blocking_hook_async(self):
+        """Found from a transcript, the project's async entry is one of two."""
+        r = self.rows[("UserPromptSubmit", WIDGET)]
+        self.assertFalse(r["is_async"])
+        self.assertIsNone(r["timeout_s"], "one entry has no timeout, so it can hang")
+        self.assertEqual(r["total_blocking_ms"], r["main_total_ms"])
 
     def test_a_hook_recorded_by_position_is_not_called_unconfigured(self):
         r = self.rows[("PostToolBatch", PLACED)]
