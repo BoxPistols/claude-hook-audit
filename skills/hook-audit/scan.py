@@ -27,9 +27,13 @@ SUCCESS = "hook_success"
 CANCELLED = "hook_cancelled"
 BLOCKED = "hook_blocking_error"          # the hook exited 2 and stopped the tool call
 CONTEXT = "hook_additional_context"      # injected context, carries no hook identity
+MESSAGE = "hook_system_message"          # a message shown to the user, likewise
+# Written without a command on purpose, so they are counted apart from the records
+# that should have named a hook and did not.
+NO_IDENTITY = (CONTEXT, MESSAGE)
 
 # A hook on a per-tool-call event blocks the loop every time it fires.
-PER_CALL_EVENTS = {"PreToolUse", "PostToolUse", "UserPromptSubmit",
+PER_CALL_EVENTS = {"PreToolUse", "PostToolUse", "PostToolBatch", "UserPromptSubmit",
                    "PermissionRequest", "PermissionDenied", "PostToolUseFailure"}
 
 P95_MIN_RUNS = 20   # below this a 95th percentile is just the maximum
@@ -38,6 +42,9 @@ SHELL_CHARS = ("|", ";", "&&", "$(", "`", ">", "<")
 INTERPRETERS = {"python", "python3", "node", "bash", "sh", "zsh", "env", "perl",
                 "ruby", "deno", "bun", "npx", "uv", "uvx"}
 BLOCKED_CMD = re.compile(r"^\[(.+?)\]:\s", re.S)
+# Some sessions record a hook's position among the hooks of its event in place of
+# its command. Which hook that was cannot be read back from the settings.
+POSITION = re.compile(r"command hook(?: \d+)?")
 # What --redact keeps of an argument. A credential rarely has either shape: a token
 # carries digits, and a header or a URL carries punctuation.
 PLAIN_ARG = re.compile(r"-{0,2}[A-Za-z][A-Za-z-]{0,23}")
@@ -81,6 +88,8 @@ def redact(s, label=False):
     a plugin's label is written by someone else and can name an absolute path.
     Only the caller knows which strings are labels.
     """
+    if POSITION.fullmatch(s):
+        return s
     if label:
         return LABEL_PATH.sub(lambda m: os.path.basename(m.group().rstrip("/")), s)
     if any(t in s for t in SHELL_CHARS):
@@ -160,6 +169,12 @@ def settings_index(sources, problems):
 
     Keyed per event because async and timeout are properties of the entry, not of
     the command: the same script can be async on one event and blocking on another.
+
+    Two entries can configure one command on one event differently, most often two
+    projects whose settings were both found from the transcripts. A run does not say
+    which entry it came from, so the reading that cannot hide a wait wins: the hook
+    is async only if every entry says so, and has a timeout only if every entry
+    sets one.
     """
     idx = {}
     for path, origin, enabled, root in sources:
@@ -189,19 +204,49 @@ def settings_index(sources, problems):
                                        .replace("$CLAUDE_PLUGIN_ROOT", root))
                     for k in keys:
                         e = idx.setdefault((event, k), {
-                            "command": cmd, "async": False, "timeout_s": None,
+                            "command": cmd, "async": True, "timeout_s": None,
                             "enabled": False, "matchers": set(), "origins": set(),
-                            "label": False})
+                            "label": False, "untimed": False})
                         e["enabled"] = e["enabled"] or enabled
                         # Recorded under the statusMessage: --redact keeps it as written
                         # but for paths.
                         e["label"] = e["label"] or k == label
-                        e["async"] = e["async"] or bool(h.get("async"))
-                        if h.get("timeout") is not None:
-                            e["timeout_s"] = h["timeout"]   # settings are in seconds
+                        e["async"] = e["async"] and bool(h.get("async"))
+                        if h.get("timeout") is None:
+                            e["untimed"] = True
+                        e["timeout_s"] = (None if e["untimed"]
+                                          else h["timeout"])  # settings are in seconds
                         e["matchers"].add(g.get("matcher") or "*")
                         e["origins"].add(origin)
     return idx
+
+
+def project_settings(cwds, known):
+    """Settings files of the projects the transcripts were written in.
+
+    A project's hooks are in its own .claude/settings*.json, and a window usually
+    spans several projects, so one --project cannot name them all. Each transcript
+    entry carries the directory it was written from. The search goes up from there
+    to the first directory that has settings, and stops below the home directory,
+    whose .claude is the user's own and already in the cascade.
+    """
+    home = os.path.realpath(os.path.expanduser("~"))
+    have = {os.path.realpath(p) for p in known}
+    out = []
+    for cwd in sorted(cwds):
+        d = os.path.realpath(cwd)
+        while d and d != home and d != os.path.dirname(d):
+            found = [f for f in (os.path.join(d, ".claude", "settings.json"),
+                                 os.path.join(d, ".claude", "settings.local.json"))
+                     if os.path.exists(f)]
+            if found:
+                for f in found:
+                    if os.path.realpath(f) not in have:
+                        have.add(os.path.realpath(f))
+                        out.append(f)
+                break
+            d = os.path.dirname(d)
+    return out
 
 
 SUBAGENT_DIR = os.sep + "subagents" + os.sep
@@ -236,21 +281,26 @@ def iter_files(root, limit, problems):
 
 
 def blocked_command(a):
-    """hook_blocking_error carries no command field. The message it does carry is
-    prefixed with the command in brackets, which is the only identity available."""
+    """hook_blocking_error carries no command field of its own. Newer records name
+    the command inside blockingError. Older ones only prefix the message with it in
+    brackets, and a Stop hook's message has no such prefix at all."""
     be = a.get("blockingError")
+    if isinstance(be, dict) and isinstance(be.get("command"), str) and be["command"]:
+        return be["command"]
     text = be.get("blockingError") if isinstance(be, dict) else be
     m = BLOCKED_CMD.match(text) if isinstance(text, str) else None
     return m.group(1) if m else None
 
 
 def collect(files):
-    runs = collections.defaultdict(list)          # (event, cmd) -> [(ms, sidechain)]
+    runs = collections.defaultdict(list)          # (event, cmd) -> [(ms, sidechain, call)]
     outcomes = collections.defaultdict(collections.Counter)
     timeouts = collections.Counter()
     timeout_ms = {}
     unattributed = collections.Counter()          # type -> runs with no identity
-    for _, path in files:
+    cwds = set()
+    lone = 0
+    for n, (_, path) in enumerate(files):
         try:
             fh = open(path, encoding="utf-8", errors="replace")
         except OSError:
@@ -269,6 +319,8 @@ def collect(files):
                 kind = a.get("type")
                 if not isinstance(kind, str) or not kind.startswith("hook_"):
                     continue
+                if isinstance(o.get("cwd"), str) and o["cwd"]:
+                    cwds.add(o["cwd"])
                 cmd = a.get("command")
                 if not isinstance(cmd, str) and kind == BLOCKED:
                     cmd = blocked_command(a)
@@ -281,14 +333,20 @@ def collect(files):
                 if isinstance(d, (int, float)):
                     # A run inside a subagent did not hold up the main session: those
                     # run in parallel with each other and with the main loop.
-                    runs[key].append((d, bool(o.get("isSidechain"))))
+                    # The hooks that match one event run in parallel, and their
+                    # records share a toolUseID. A record without one stands alone.
+                    call = a.get("toolUseID")
+                    if not isinstance(call, str) or not call:
+                        lone += 1
+                        call = lone
+                    runs[key].append((d, bool(o.get("isSidechain")), (n, key[0], call)))
                 # timedOut is present on every cancellation. False is the user
                 # pressing Esc, which says nothing about how fast the hook is.
                 if a.get("timedOut"):
                     timeouts[key] += 1
                     if a.get("timeoutMs"):
                         timeout_ms[key] = a["timeoutMs"]
-    return runs, outcomes, timeouts, timeout_ms, unattributed
+    return runs, outcomes, timeouts, timeout_ms, unattributed, cwds
 
 
 def percentile(arr, q):
@@ -302,9 +360,9 @@ def build_rows(runs, outcomes, timeouts, cfg, hide):
     rows = []
     for key in set(runs) | set(outcomes):
         pairs = runs.get(key) or []
-        main = sorted(d for d, side in pairs if not side)
-        sub = sorted(d for d, side in pairs if side)
-        every = sorted(d for d, _ in pairs)
+        main = sorted(d for d, side, _ in pairs if not side)
+        sub = sorted(d for d, side, _ in pairs if side)
+        every = sorted(d for d, _, _ in pairs)
         meta = cfg.get(key) or {}
         counts = outcomes.get(key) or {}
         rows.append({
@@ -328,14 +386,33 @@ def build_rows(runs, outcomes, timeouts, cfg, hide):
             "timeout_s": meta.get("timeout_s"),
             "is_async": bool(meta.get("async")),
             "in_settings": key in cfg,
+            "position_only": bool(POSITION.fullmatch(key[1])),
             "origins": sorted(meta.get("origins") or []),
             "matchers": sorted(meta.get("matchers") or []),
             "other_outcomes": {k: v for k, v in counts.items()
-                               if k not in (SUCCESS, CANCELLED, BLOCKED, CONTEXT)},
+                               if k not in (SUCCESS, CANCELLED, BLOCKED) + NO_IDENTITY},
             "_key": key,
         })
     rows.sort(key=lambda r: (-r["total_blocking_ms"], -r["total_ms"], r["event"]))
     return rows
+
+
+def waited_ms(runs, cfg):
+    """Main-session time spent waiting on blocking hooks, with overlap counted once.
+
+    The hooks that match one event start together, so the session waits for the
+    slowest of them, not for their sum. Adding the durations would report a wait
+    that did not happen: one tool call held for ten minutes by three hooks is ten
+    minutes, not thirty.
+    """
+    slowest = {}
+    for key, pairs in runs.items():
+        if (cfg.get(key) or {}).get("async"):
+            continue
+        for d, side, call in pairs:
+            if not side and d > slowest.get(call, 0):
+                slowest[call] = d
+    return round(sum(slowest.values()))
 
 
 def unobserved(cfg, observed):
@@ -407,15 +484,23 @@ def main():
             print("warning: %s" % p, file=sys.stderr)
         sys.exit("no transcripts found under %s" % root)
 
+    runs, outcomes, timeouts, timeout_ms, unattributed, cwds = collect(files)
+
+    cascade += project_settings(cwds, cascade)
     sources = [(p, os.path.basename(p), True, None) for p in cascade]
     sources += plugin_hook_sources(cascade, problems)
     cfg = settings_index(sources, problems)
 
-    runs, outcomes, timeouts, timeout_ms, unattributed = collect(files)
     rows = build_rows(runs, outcomes, timeouts, cfg, args.redact)
     silent = unobserved(cfg, set(runs) | set(outcomes))
     show = redact if args.redact else (lambda c: c)
-    unknown = [r for r in rows if not r["in_settings"]]
+    unknown = [r for r in rows if not r["in_settings"] and not r["position_only"]]
+    placed = [r for r in rows if r["position_only"]]
+    by_design = {k: v for k, v in unattributed.items() if k in NO_IDENTITY}
+    unattributed = {k: v for k, v in unattributed.items() if k not in NO_IDENTITY}
+    blocking = [r for r in rows if not r["is_async"]]
+    summed = sum(r["total_blocking_ms"] for r in blocking)
+    waited = waited_ms(runs, cfg)
     subagents = sum(1 for _, p in files if is_subagent(p))
     span_days = (files[0][0] - files[-1][0]) / 86400
 
@@ -427,7 +512,10 @@ def main():
                    "redacted": args.redact,
                    "sources": [o for _, o, _, _ in sources],
                    "problems": problems,
+                   "blocking_wait_ms": waited,
+                   "blocking_sum_ms": summed,
                    "unattributed_records": dict(unattributed),
+                   "records_without_identity": by_design,
                    "hooks": [dict([(k, v) for k, v in r.items() if k != "_key"],
                                   timeout_observed_ms=timeout_ms.get(r["_key"]))
                              for r in rows],
@@ -452,16 +540,18 @@ def main():
         print("warning: could not read %s" % p)
     print()
 
-    blocking = [r for r in rows if not r["is_async"]]
-    total_block = sum(r["total_blocking_ms"] for r in blocking)
     sub_total = sum(r["subagent_total_ms"] for r in rows)
     print("Blocking hooks held up the main session for at least %.1f minutes over this "
-          "window" % (total_block / 60000))
+          "window" % (waited / 60000))
     print("  (%d of %d observed event/hook pairs block). A floor, not a total: a hook"
           % (len(blocking), len(rows)))
     print("  that succeeds with empty output is never persisted, and %d configured hooks"
           % len(silent))
     print("  were not observed at all.")
+    if summed - waited >= 6000:
+        print("  The rows below add up to %.1f minutes. Hooks that match the same event "
+              "run in" % (summed / 60000))
+        print("  parallel, so the time they overlapped is counted once here.")
     if sub_total:
         print("  A further %.1f minutes of hook time ran inside subagents. Those run in "
               "parallel" % (sub_total / 60000))
@@ -472,6 +562,19 @@ def main():
               % (len(unknown), "" if one else "s", "is" if one else "are"))
         print("  an installed plugin, so %s counted as blocking, which may be wrong."
               % ("it is" if one else "they are"))
+    if placed:
+        one = len(placed) == 1
+        print("  %d observed hook%s (marked #) %s recorded by position, as \"command hook "
+              "N\","
+              % (len(placed), "" if one else "s", "is" if one else "are"))
+        print("  with no command to match against the settings, so %s counted as "
+              "blocking," % ("it is" if one else "they are"))
+        print("  which may be wrong.")
+    if by_design:
+        n = sum(by_design.values())
+        print("  %d record%s carr%s no hook identity by design, and no duration:"
+              % (n, "" if n == 1 else "s", "ies" if n == 1 else "y"))
+        print("  %s." % ", ".join("%s x%d" % kv for kv in sorted(by_design.items())))
     if unattributed:
         n = sum(unattributed.values())
         print("  %d record%s name%s no command and could not be attributed to a hook: %s."
@@ -481,7 +584,7 @@ def main():
 
     def marks(r):
         return ("*" if not r["is_async"] and r["event"] in PER_CALL_EVENTS else " ") \
-               + ("?" if not r["in_settings"] else " ")
+               + ("#" if r["position_only"] else "?" if not r["in_settings"] else " ")
 
     def table(title, subset, note=None):
         if not subset:
@@ -514,8 +617,9 @@ def main():
             if r["runs"] and r["timeout_s"] is None and r["_key"] not in timeout_ms]
     if hang:
         print("BLOCKING WITH NO KNOWN TIMEOUT")
-        print("  These fall back to the event default, which can be minutes. One "
-              "unresponsive dependency stalls the loop for that long.")
+        print("  These fall back to the default, which the hooks reference gives as 600 "
+              "seconds for a")
+        print("  command hook. One unresponsive dependency stalls the loop for that long.")
         for r in hang:
             print("  [%s] max seen %s  %s"
                   % (r["event"], ms(r["max_ms"]).strip(), r["command"][:CMD_W]))

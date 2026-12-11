@@ -38,9 +38,9 @@ STOPPED A TOOL CALL (hook exited 2)
   10x  [PostToolUse] [prose linter, from the installed plugin]
 ```
 
-An excerpt of a real report. Hook names are replaced with brackets, and the two ranked
-rows are shown as they read before those hooks were marked `async`; every number is
-measured. A real run prints the command, and `--redact` prints the script's file name
+An excerpt of a real report from September 2026. Hook names are replaced with brackets,
+and the two ranked rows are shown as they read before those hooks were marked `async`;
+every number is measured. A real run prints the command, and `--redact` prints the script's file name
 with its plain-word arguments.
 
 Two hooks that each look fine at 300ms were costing 25 of those 27.7 minutes. Both only
@@ -68,7 +68,7 @@ Then ask Claude to audit your hooks. To run the scanner without the plugin:
 
 ```bash
 git clone https://github.com/BoxPistols/claude-hook-audit
-python3 claude-hook-audit/skills/hook-audit/scan.py --project "$PWD"
+python3 claude-hook-audit/skills/hook-audit/scan.py
 ```
 
 Python 3.9+, no dependencies. Reads local files only, makes no network calls, and
@@ -78,10 +78,11 @@ changes nothing on its own.
 
 | Section | What it answers |
 |---|---|
-| Ranked by main-session total | Summed durations, main session only. Catches the cheap hook that fires thousands of times |
+| Headline | Main-session time spent waiting on blocking hooks. Hooks that ran in parallel on one event are counted once |
+| Ranked by main-session total | Summed durations per hook, main session only. Catches the cheap hook that fires thousands of times |
 | Blocking vs async | Which of these are actually costing you wall clock |
 | Subagent runs, per hook | How much of that time was inside a subagent, where it overlaps instead of accumulating |
-| No known timeout | Which blocking hooks can stall for the event default, often minutes |
+| No known timeout | Which blocking hooks can stall for the default, 600 seconds for a command hook |
 | Timed out | Which hooks ran until their limit fired. `durationMs` there is a floor, and can overshoot the limit |
 | Stopped a tool call | Which hooks exited 2. Expected from a gate, a bug plus a retry from a reporter |
 | Unrecognized outcomes | Record types this scanner does not know about, rather than silence |
@@ -104,6 +105,18 @@ sum is free.
 percentile on the largest sample, so it would be the `max` column under a different
 name.
 
+## Why the headline is not the sum of the rows
+
+The hooks that match one event start together, and the session waits for the slowest of
+them. Their records share a `toolUseID`, so the headline takes the longest blocking run
+of each call and adds those up. Each row still shows the full time of its own hook, so
+the rows can add up to more than the headline, and the report says by how much.
+
+The case that showed this: one tool call on which three hooks were cancelled after
+590, 590 and 604 seconds. Summed, that is 30 minutes of waiting. The session waited ten.
+Over the 14-day window it came from, adding the rows gave 139.2 minutes and counting
+each call once gave 113.1.
+
 ## What it can and cannot see
 
 The headline is a floor. Only hook runs that Claude Code persisted are in it, and a hook
@@ -111,21 +124,35 @@ that succeeds with empty output is not persisted. The report says how many confi
 hooks it never saw.
 
 To decide whether a run blocked the loop, the scanner matches each run against the hook
-that produced it. Four things make that matching non-obvious, and all four are handled:
+that produced it. Six things make that matching non-obvious, and all six are handled:
 
 - A hook with a `statusMessage` is recorded under that message, not under its command.
 - A plugin declares its hooks in its own `hooks/hooks.json`, not in `settings.json`. Those
   are read too, including for a plugin turned off since, because the window still holds
   the runs it made while it was on.
 - A hook that stopped a tool call by exiting 2 is recorded with no `command` field and no
-  `durationMs`. The command is recoverable from the message it does carry, so those runs
-  are attributed rather than dropped, and they get a row even with no timing.
+  `durationMs`. Its `blockingError` names the command, and in older records only the
+  message does, in brackets. Either way those runs are attributed rather than dropped,
+  and they get a row even with no timing.
 - A plugin command can be recorded with `${CLAUDE_PLUGIN_ROOT}` already expanded, so both
   forms are indexed.
+- A project's hooks are in that project's `.claude/settings*.json`, and a window usually
+  spans several projects. Each transcript entry names the directory it was written from,
+  so the scanner looks upward from there for the project's settings. No flag is needed.
+- Some sessions record a hook as `command hook 4`: its position among the hooks of that
+  event, in place of its command. Which hook that was cannot be read back from the
+  settings, so these rows are marked `#` and kept apart from the unmatched ones.
+
+A run does not say which settings file its hook came from. When two entries configure
+the same command on the same event differently, as two projects can, the hook is read
+as async only if every entry says so, and as having a timeout only if every entry sets
+one.
 
 Anything still unmatched is marked `?` in the report and counted as blocking, which is the
-conservative reading, not a measurement. Records that name no hook at all are counted and
-named rather than silently dropped, and an outcome type this scanner does not recognize is
+conservative reading, not a measurement. So is a row marked `#`. Records that carry no
+hook identity by design (injected context, a message shown to the user) are counted on
+their own line. Records that should have named a hook and did not are counted and named
+rather than silently dropped, and an outcome type this scanner does not recognize is
 reported as such: this reads a format it does not own.
 
 A file it could not read, and a settings file that exists but does not parse, are reported
@@ -185,14 +212,19 @@ and MCP servers. This project deliberately does not overlap with it.
 - A timeout in `settings.json` is in seconds; everything a transcript records is in
   milliseconds. The JSON keeps them as `timeout_s` and `timeout_observed_ms`.
 - Read from the settings cascade: `~/.claude/settings.json`, `settings.local.json`, the
-  project's `.claude/settings*.json` with `--project`, any `--settings FILE`, and the
-  `hooks/hooks.json` of each installed plugin.
+  `.claude/settings*.json` of each project a transcript in the window was written in
+  (and of `--project`, for a project with no transcript yet), any `--settings FILE`, and
+  the `hooks/hooks.json` of each installed plugin. Managed policy settings and hooks
+  declared in skill or subagent frontmatter are not read; their runs show up marked `?`.
 
 ## What it was validated against
 
 The record shapes above were read off about 10,000 hook records written by Claude Code
-2.1.267 through 2.1.275, on one machine with one person's hook configuration. That is the
-evidence behind every claim here about what the transcript contains. A different version
+2.1.267 through 2.1.275 in September 2026, and again off about 98,000 written by 2.1.330
+through 2.1.345 in December, on one machine with one person's hook configuration. That is
+the evidence behind every claim here about what the transcript contains. The second pass
+found three shapes the first had not seen: the command inside `blockingError`, the
+positional `command hook N`, and the `hook_system_message` type. A different version
 may write something different, so an outcome type this scanner does not recognize is
 reported as unrecognized rather than dropped, and a run it cannot attribute to a hook is
 counted and named. If your report shows either, the format has moved and the numbers
@@ -242,11 +274,17 @@ Python 3.9以上、依存なし。ローカルのファイルを読むだけで�
 | メインセッションでの合計時間の降順 | メインセッションでの所要時間の実測和。安いフックが大量に発火している場合を捕まえる |
 | ブロックと非同期の区別 | 実際に待たされているのはどれか |
 | サブエージェント内の実行(フックごと) | そのうちサブエージェント内で走った時間。並行して走るため、合計には積み上がらない |
-| タイムアウト未設定 | 既定値(数分になりうる)まで止まりうるフックはどれか |
+| タイムアウト未設定 | 既定値(コマンドのフックは600秒)まで止まりうるフックはどれか |
 | タイムアウト発生 | 上限まで走ったもの。`durationMs`は下限であって所要時間ではない |
 | ツール呼び出しを止めた | 終了コード2で止めたフック。ゲートなら想定どおり、報告用のフックなら不具合で、毎回やり直しが発生する |
 | 未知の結果 | このスキャナが知らない型の記録。黙って捨てずに出す |
 | 設定にあるが記録なし | 無音のフック。成功して出力が空のものはログに残らないため、ゼロは「記録が無い」であって「使われていない」ではない |
+
+## 見出しの数字が行の合計にならない理由
+
+同じイベントに一致したフックは同時に始まり、セッションはそのうち最も遅いものを待ちます。その記録は同じ`toolUseID`を持つので、見出しの数字は、呼び出しごとにブロックするフックの最長の実行を取って足したものです。各行はそのフック自身の時間をそのまま出すので、行を足すと見出しより大きくなることがあり、その差もレポートに出ます。
+
+これが分かったのは、1回のツール呼び出しで3つのフックが590秒・590秒・604秒で打ち切られた記録でした。足すと30分の待ち時間になりますが、セッションが待ったのは10分です。この記録を含む14日ぶんでは、行を足すと139.2分、呼び出しごとに1回だけ数えると113.1分でした。
 
 ## サブエージェントの実行を合計に入れない
 
@@ -256,16 +294,22 @@ Python 3.9以上、依存なし。ローカルのファイルを読むだけで�
 
 合計値は下限です。ログに永続化された実行しか入っておらず、成功して出力が空のフックは永続化されません。見えていない設定済みフックが何件あるかはレポートに出ます。
 
-ブロックしたかどうかの判定には、実行1件ごとに元のフック設定を突き合わせます。素直でない点が4つあり、すべて扱っています。
+ブロックしたかどうかの判定には、実行1件ごとに元のフック設定を突き合わせます。素直でない点が6つあり、すべて扱っています。
 
 - `statusMessage`を持つフックは、コマンドではなくそのメッセージでログに記録されます
 - プラグインのフックは`settings.json`ではなくプラグイン自身の`hooks/hooks.json`に書かれています。後から無効化したプラグインも読みます(有効だった期間の実行がログに残っているため)
-- 終了コード2でツール呼び出しを止めたフックは、`command`も`durationMs`も持ちません。メッセージ側にコマンドが入っているので、そこから復元して計上します。所要時間が無くても行として出します
+- 終了コード2でツール呼び出しを止めたフックは、`command`も`durationMs`も持ちません。`blockingError`の中にコマンドが入っているので(古い記録ではメッセージの先頭の角括弧の中)、そこから復元して計上します。所要時間が無くても行として出します
 - プラグインのコマンドは`${CLAUDE_PLUGIN_ROOT}`が展開済みの形で記録されることがあるため、両方の形で索引します
+- プロジェクトのフックは、そのプロジェクトの`.claude/settings*.json`に書かれています。ログの各記録には書かれた場所のディレクトリが入っているので、そこから上へ辿ってプロジェクトの設定を探します。フラグの指定は要りません
+- セッションによっては、フックが`command hook 4`のように、コマンドではなくそのイベントの中での順番で記録されます。どのフックだったかは設定から引き直せないので、`#`を付けて、突き合わせられなかったものとは分けて出します
 
-それでも突き合わせられなかったものは`?`を付け、ブロックとして数えます。これは安全側の仮定であって、計測結果ではありません。識別できない記録は件数と型名を出します。知らない型の記録も「知らない型」として報告します。自分が仕様を持っていない形式を読んでいるためです。
+実行の記録は、そのフックがどの設定ファイルのものかを持ちません。2つのプロジェクトが同じコマンドを同じイベントに違う設定で登録しているような場合は、すべての登録が非同期のときだけ非同期として、すべての登録がタイムアウトを持つときだけタイムアウトありとして扱います。
 
-ここで挙げた記録の形は、Claude Code 2.1.267から2.1.275が書いた約10,000件のhook記録から読み取ったものです。1台、1人のフック構成ぶんです。別の版では違う形を書く可能性があるため、知らない型は「知らない型」として、識別できない記録は件数と型名として出します。どちらかがレポートに出たら、形式が変わったと考えて周辺の数字を見直してください。
+それでも突き合わせられなかったものは`?`を付け、ブロックとして数えます。これは安全側の仮定であって、計測結果ではありません。`#`の行も同じ扱いです。もともとフックの名前を持たない記録(差し込まれたコンテキスト、利用者に見せるメッセージ)は、専用の行で件数を出します。名前を持つはずなのに持たない記録は件数と型名を出します。知らない型の記録も「知らない型」として報告します。自分が仕様を持っていない形式を読んでいるためです。
+
+読まない設定もあります。組織が配る管理設定と、スキルやサブエージェントのフロントマターに書かれたフックです。これらの実行は`?`の行として出ます。
+
+ここで挙げた記録の形は、Claude Code 2.1.267から2.1.275が書いた約10,000件(2026年9月)と、2.1.330から2.1.345が書いた約98,000件(2026年12月)のフックの記録から読み取ったものです。1台、1人のフック構成ぶんです。2回めの確認では、1回めに無かった形が3つ見つかりました。`blockingError`の中のコマンド、順番だけの`command hook N`、`hook_system_message`の型です。別のバージョンでは違う形を書く可能性があるため、知らない型は「知らない型」として、識別できない記録は件数と型名として出します。どちらかがレポートに出たら、形式が変わったと考えて周辺の数字を見直してください。
 
 読めなかったファイルと、存在するのにパースできない設定ファイルは警告として出します。黙って空の設定として扱うと、「どれも非同期でなく、どれもタイムアウト未設定」という確信のあるレポートが出てしまいます。`--settings`と`--project`に存在しないパスを渡した場合は警告ではなくエラーにします。
 
@@ -279,7 +323,7 @@ Python 3.9以上、依存なし。ローカルのファイルを読むだけで�
 
 役割で分けます。判定するフック(検査・ゲート・書き込み前の確認)はブロックする必要があるので、そのままにします。知らせるだけのフック(ステータス表示・通知・ログ送信)は`"async": true`にします。全イベントで動いたまま、待ち時間だけ消えます。matcherを削る方法より副作用が小さく、表示の粒度を失いません。
 
-ブロックするフックには必ず`timeout`を明示します。既定値は数分になりうるので、応答しない相手を待ち続けます。
+ブロックするフックには必ず`timeout`を明示します。コマンドのフックの既定値は600秒なので、応答しない相手を待ち続けます。
 
 ## 既存のものとの違い
 

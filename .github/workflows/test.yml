@@ -11,17 +11,25 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
+      # One version failing to install says nothing about the other.
+      fail-fast: false
       matrix:
-        # The floor the README promises, and the current release.
-        python: ["3.9", "3.13"]
+        include:
+          # The floor the README promises. ubuntu-latest no longer carries a 3.9 build.
+          - python: "3.9"
+            os: ubuntu-24.04
+          # The current release.
+          - python: "3.14"
+            os: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Do not leave the job's token in the checkout's git config.
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v

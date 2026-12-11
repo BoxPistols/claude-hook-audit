@@ -3,7 +3,12 @@
 ## What this reads, and what it does not do
 
 `scan.py` reads local files only: the session transcripts under `~/.claude/projects/`,
-the settings files in the cascade, and the `hooks/hooks.json` of installed plugins. It
+the settings files in the cascade, the `hooks/hooks.json` of installed plugins, and the
+`.claude/settings.json` and `.claude/settings.local.json` of each project a transcript
+in the window was written in. It finds those projects from the working directory each
+transcript entry records, looking upward from it and stopping below your home
+directory. From every settings file it reads the `hooks` and `enabledPlugins` keys and
+nothing else. It
 makes no network calls, starts no subprocesses, writes no files, and collects no
 telemetry. It changes no configuration: every suggestion in the report is for you to
 apply by hand.

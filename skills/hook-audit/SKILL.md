@@ -13,15 +13,19 @@ front of the hooks first, and no hook is re-executed to measure it.
 ## Run it
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/hook-audit/scan.py" --project "$PWD"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/hook-audit/scan.py"
 ```
+
+The settings of every project a transcript in the window was written in are found from
+the transcripts themselves. Add `--project "$PWD"` only for a project that has no
+transcript yet.
 
 Useful flags: `--files N` to limit the window to the N most recent transcripts,
 `--json` for machine-readable output, `--settings FILE` to add a settings file,
 `--redact` to print basenames instead of full commands.
 
-Blocking or async comes from the current configuration: the settings cascade plus the
-`hooks/hooks.json` of each installed plugin. The timings come from the window. After
+Blocking or async comes from the current configuration: the settings cascade, those
+project settings, and the `hooks/hooks.json` of each installed plugin. The timings come from the window. After
 changing a hook's configuration, past runs still appear under the new mode.
 
 ## Read the report in this order
@@ -44,7 +48,13 @@ two tables separately and never propose "removing" an async hook to save time.
 
 Rows marked `*` fire on every tool call or prompt. Rows marked `?` were not found in
 any configuration, so their mode is an assumption; say so rather than reporting them
-as measured blocking time.
+as measured blocking time. Rows marked `#` are recorded as `command hook N`, a position
+in place of the command. Their mode is the same kind of assumption, and which hook
+each one is cannot be read back from the settings, so do not guess a name for it.
+
+The headline is not the sum of the rows. Hooks that match one event run in parallel, so
+the headline counts the slowest blocking run of each call once. Quote the headline for
+"how long did I wait", and a row's `main` for "how much does this hook cost".
 
 ### 2b. Subagent time is not time anyone waited
 
