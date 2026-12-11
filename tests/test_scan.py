@@ -297,13 +297,13 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(scan.waited_ms(runs, cfg), 7000 + 1000)
 
     def test_the_report_says_so_when_overlap_changes_the_headline(self):
-        home = tempfile.mkdtemp()
-        cfg = build(home)
-        with open(os.path.join(cfg, "projects", "example-project", "s.jsonl"), "w",
-                  encoding="utf-8") as f:
-            f.write(rec("PreToolUse", 600000, WIDGET, toolUseID="call-9")
-                    + rec("PreToolUse", 590000, QUIET, toolUseID="call-9"))
-        report = run(home).stdout.decode()
+        with tempfile.TemporaryDirectory() as home:
+            cfg = build(home)
+            with open(os.path.join(cfg, "projects", "example-project", "s.jsonl"), "w",
+                      encoding="utf-8") as f:
+                f.write(rec("PreToolUse", 600000, WIDGET, toolUseID="call-9")
+                        + rec("PreToolUse", 590000, QUIET, toolUseID="call-9"))
+            report = run(home).stdout.decode()
         self.assertIn("at least 10.0 minutes", report)
         self.assertIn("The rows below add up to 19.8 minutes", report)
         self.assertNotIn("The rows below add up", self.report)
