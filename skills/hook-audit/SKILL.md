@@ -44,7 +44,13 @@ two tables separately and never propose "removing" an async hook to save time.
 
 Rows marked `*` fire on every tool call or prompt. Rows marked `?` were not found in
 any configuration, so their mode is an assumption; say so rather than reporting them
-as measured blocking time.
+as measured blocking time. Rows marked `#` are recorded as `command hook N`, a position
+in place of the command. Their mode is the same kind of assumption, and which hook
+each one is cannot be read back from the settings, so do not guess a name for it.
+
+The headline is not the sum of the rows. Hooks that match one event run in parallel, so
+the headline counts the slowest blocking run of each call once. Quote the headline for
+"how long did I wait", and a row's `main` for "how much does this hook cost".
 
 ### 2b. Subagent time is not time anyone waited
 
