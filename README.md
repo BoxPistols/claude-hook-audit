@@ -68,7 +68,7 @@ Then ask Claude to audit your hooks. To run the scanner without the plugin:
 
 ```bash
 git clone https://github.com/BoxPistols/claude-hook-audit
-python3 claude-hook-audit/skills/hook-audit/scan.py --project "$PWD"
+python3 claude-hook-audit/skills/hook-audit/scan.py
 ```
 
 Python 3.9+, no dependencies. Reads local files only, makes no network calls, and

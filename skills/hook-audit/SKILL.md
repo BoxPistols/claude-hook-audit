@@ -13,15 +13,19 @@ front of the hooks first, and no hook is re-executed to measure it.
 ## Run it
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/skills/hook-audit/scan.py" --project "$PWD"
+python3 "${CLAUDE_PLUGIN_ROOT}/skills/hook-audit/scan.py"
 ```
+
+The settings of every project a transcript in the window was written in are found from
+the transcripts themselves. Add `--project "$PWD"` only for a project that has no
+transcript yet.
 
 Useful flags: `--files N` to limit the window to the N most recent transcripts,
 `--json` for machine-readable output, `--settings FILE` to add a settings file,
 `--redact` to print basenames instead of full commands.
 
-Blocking or async comes from the current configuration: the settings cascade plus the
-`hooks/hooks.json` of each installed plugin. The timings come from the window. After
+Blocking or async comes from the current configuration: the settings cascade, those
+project settings, and the `hooks/hooks.json` of each installed plugin. The timings come from the window. After
 changing a hook's configuration, past runs still appear under the new mode.
 
 ## Read the report in this order
